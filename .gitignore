@@ -1,0 +1,9 @@
+# Binaries
+server
+client
+
+# Dynamic configuration files
+config.json
+
+# OS files
+.DS_Store
