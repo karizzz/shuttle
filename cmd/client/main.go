@@ -26,7 +26,8 @@ func main() {
 	serverAddr := flag.String("addr", "localhost:50051", "Shuttle gRPC server address")
 	loop := flag.Bool("loop", true, "Send requests continuously in a loop")
 	count := flag.Int("count", 30, "Number of requests to send if loop is false")
-	interval := flag.Int("interval-ms", 800, "Interval between requests in milliseconds")
+	intervalMs := flag.Int("interval-ms", 800, "Interval between requests in milliseconds (acts as a basic rate limiter)")
+	timeoutMs := flag.Int("timeout-ms", 2000, "Per-request timeout in milliseconds")
 	flag.Parse()
 
 	// Set up connection to server
@@ -42,15 +43,17 @@ func main() {
 	fmt.Println("          SHUTTLE: LLM CLIENT TESTER              ")
 	fmt.Println("==================================================")
 	fmt.Printf("[CLIENT] Connecting to Shuttle gRPC at %s\n", *serverAddr)
-	fmt.Printf("[CLIENT] Mode: loop=%t, interval=%dms\n", *loop, *interval)
+	fmt.Printf("[CLIENT] Mode: loop=%t, interval=%dms, timeout=%dms\n", *loop, *intervalMs, *timeoutMs)
 	fmt.Println("--------------------------------------------------")
 
-	rand.Seed(time.Now().UnixNano())
+	// Note: In Go 1.20+, the global rand is automatically seeded.
+	// No need to call rand.Seed() manually.
 
 	reqNum := 1
 	for {
 		prompt := prompts[rand.Intn(len(prompts))]
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		timeout := time.Duration(*timeoutMs) * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 
 		start := time.Now()
 		resp, err := client.GenerateResponse(ctx, &pb.InferenceRequest{
@@ -75,6 +78,6 @@ func main() {
 		}
 
 		reqNum++
-		time.Sleep(time.Duration(*interval) * time.Millisecond)
+		time.Sleep(time.Duration(*intervalMs) * time.Millisecond)
 	}
 }
