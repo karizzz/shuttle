@@ -1,6 +1,6 @@
 # Binaries
-server
-client
+/server
+/client
 
 # Dynamic configuration files
 config.json
