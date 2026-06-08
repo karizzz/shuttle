@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package gateway;
+
+option go_package = "github.com/karizzz/shuttle/proto";
+
+// GatewayService manages LLM request routing, shadowing, and safety rollbacks.
+service GatewayService {
+  rpc GenerateResponse (InferenceRequest) returns (InferenceResponse);
+}
+
+message InferenceRequest {
+  string route_key = 1;      // Virtual route identifier (e.g. "customer-support")
+  string prompt = 2;         // Input prompt
+  float temperature = 3;
+  uint32 max_tokens = 4;
+}
+
+message InferenceResponse {
+  string text = 1;           // Primary model response text
+  uint32 tokens_used = 2;    // Tokens consumed by the primary model
+  string model_used = 3;     // The actual model that served this request (e.g. "gpt-4o-prod")
+  string request_id = 4;     // Trace ID for this request
+  bool cached = 5;           // True if served from semantic cache
+}
