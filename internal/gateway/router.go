@@ -36,6 +36,13 @@ type EvalRequest struct {
 	ShadowDur    time.Duration
 }
 
+// RouteOptions contains optional per-request routing overrides.
+// These are typically populated from HTTP headers or gRPC metadata.
+type RouteOptions struct {
+	ModelOverride  string // If set, bypass weighted selection and route directly to this model (from X-Model-Version header)
+	DisableShadow  bool   // If true, skip all shadow dispatch for this request (from X-Shadow-Disable header)
+}
+
 // Router coordinates model requests, traffic splitting, and async shadowing.
 type Router struct {
 	configManager *ConfigManager
@@ -55,18 +62,43 @@ func NewRouter(cm *ConfigManager, client LLMClient, evalChan chan<- EvalRequest)
 }
 
 // Route handles the logic of selecting the primary target, executing it, and shadowing asynchronously.
-func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp float32, maxTokens uint32) (*RouteResult, error) {
+// The opts parameter allows per-request overrides (model targeting, shadow suppression).
+func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp float32, maxTokens uint32, opts ...RouteOptions) (*RouteResult, error) {
 	requestID := uuid.New().String()
+
+	// Merge options (at most one RouteOptions should be passed)
+	var opt RouteOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 
 	rule, exists := r.configManager.GetRouteRule(routeKey)
 	if !exists {
 		return &RouteResult{RequestID: requestID}, fmt.Errorf("route key '%s' not configured", routeKey)
 	}
 
-	// Select Primary Backend using weighted random selection
-	primaryTarget, err := r.selectPrimary(rule.Primaries)
-	if err != nil {
-		return &RouteResult{RequestID: requestID}, fmt.Errorf("failed to select primary backend: %v", err)
+	// Select Primary Backend: use override if provided, otherwise weighted random selection
+	var primaryTarget string
+	var err error
+	if opt.ModelOverride != "" {
+		// Validate that the override model exists in the route's primaries
+		found := false
+		for _, p := range rule.Primaries {
+			if p.Model == opt.ModelOverride {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return &RouteResult{RequestID: requestID}, fmt.Errorf("model override '%s' not found in primaries for route '%s'", opt.ModelOverride, routeKey)
+		}
+		primaryTarget = opt.ModelOverride
+		log.Printf("[ROUTE] Request %s: using model override %s", requestID[:8], primaryTarget)
+	} else {
+		primaryTarget, err = r.selectPrimary(rule.Primaries)
+		if err != nil {
+			return &RouteResult{RequestID: requestID}, fmt.Errorf("failed to select primary backend: %v", err)
+		}
 	}
 
 	// Execute Primary LLM Request (Synchronously)
@@ -113,53 +145,55 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 		}
 	}
 
-	// Dispatch Shadow LLM Requests (Asynchronously)
-	for _, shadow := range rule.Shadows {
-		// Roll the dice based on SampleRate
-		if r.rng.Float64() <= shadow.SampleRate {
-			// Spawn non-blocking background worker
-			go func(shTarget ShadowTarget) {
-				defer func() {
-					if rec := recover(); rec != nil {
-						log.Printf("[RECOVERY] Panic prevented in shadow execution: %v", rec)
+	// Dispatch Shadow LLM Requests (Asynchronously) — unless disabled via header
+	if !opt.DisableShadow {
+		for _, shadow := range rule.Shadows {
+			// Roll the dice based on SampleRate
+			if r.rng.Float64() <= shadow.SampleRate {
+				// Spawn non-blocking background worker
+				go func(shTarget ShadowTarget) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[RECOVERY] Panic prevented in shadow execution: %v", rec)
+						}
+					}()
+
+					// We intentionally use context.Background() instead of the request ctx here.
+					// Shadow requests are "fire-and-forget": even if the client disconnects and
+					// the primary ctx is cancelled, we still want the shadow request to complete
+					// so we can collect quality metrics and evaluate the candidate model.
+					shadowCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+
+					shadowStart := time.Now()
+					shadowText, shadowTokens, shadowErr := r.client.Generate(shadowCtx, prompt, shTarget.Model, temp, maxTokens)
+					shadowDur := time.Since(shadowStart)
+
+					// Record metrics for the shadow request
+					RecordRequestMetrics(routeKey, shTarget.Model, "shadow", shadowDur, shadowTokens, shadowErr)
+
+					// Push results to evaluation engine
+					select {
+					case r.evalChannel <- EvalRequest{
+						RequestID:     requestID,
+						RouteKey:      routeKey,
+						Prompt:        prompt,
+						PrimaryModel:  primaryTarget,
+						PrimaryText:   primaryText,
+						PrimaryTokens: primaryTokens,
+						PrimaryDur:    primaryDur,
+						ShadowModel:   shTarget.Model,
+						ShadowText:    shadowText,
+						ShadowTokens:  shadowTokens,
+						ShadowErr:     shadowErr,
+						ShadowDur:     shadowDur,
+					}:
+					default:
+						// Evaluation channel full, drop evaluation to avoid blocking shadow goroutine
+						log.Printf("[WARN] Eval channel full, dropped shadow eval for request %s", requestID)
 					}
-				}()
-
-				// We intentionally use context.Background() instead of the request ctx here.
-				// Shadow requests are "fire-and-forget": even if the client disconnects and
-				// the primary ctx is cancelled, we still want the shadow request to complete
-				// so we can collect quality metrics and evaluate the candidate model.
-				shadowCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-
-				shadowStart := time.Now()
-				shadowText, shadowTokens, shadowErr := r.client.Generate(shadowCtx, prompt, shTarget.Model, temp, maxTokens)
-				shadowDur := time.Since(shadowStart)
-
-				// Record metrics for the shadow request
-				RecordRequestMetrics(routeKey, shTarget.Model, "shadow", shadowDur, shadowTokens, shadowErr)
-
-				// Push results to evaluation engine
-				select {
-				case r.evalChannel <- EvalRequest{
-					RequestID:     requestID,
-					RouteKey:      routeKey,
-					Prompt:        prompt,
-					PrimaryModel:  primaryTarget,
-					PrimaryText:   primaryText,
-					PrimaryTokens: primaryTokens,
-					PrimaryDur:    primaryDur,
-					ShadowModel:   shTarget.Model,
-					ShadowText:    shadowText,
-					ShadowTokens:  shadowTokens,
-					ShadowErr:     shadowErr,
-					ShadowDur:     shadowDur,
-				}:
-				default:
-					// Evaluation channel full, drop evaluation to avoid blocking shadow goroutine
-					log.Printf("[WARN] Eval channel full, dropped shadow eval for request %s", requestID)
-				}
-			}(shadow)
+				}(shadow)
+			}
 		}
 	}
 

@@ -9,8 +9,17 @@ import (
 
 // BackendTarget represents a target LLM model and its routing weight.
 type BackendTarget struct {
-	Model  string `json:"model"`  // The backend model name (e.g. "gpt-4o-prod")
-	Weight int    `json:"weight"` // Traffic weight (e.g. 90 for 90%). Sum of weights for all primaries in a route must be > 0.
+	Model    string `json:"model"`              // The backend model name (e.g. "gpt-4o-prod")
+	Weight   int    `json:"weight"`             // Traffic weight (e.g. 90 for 90%). Sum of weights for all primaries in a route must be > 0.
+	Provider string `json:"provider,omitempty"` // LLM provider: "openai", "mock". Defaults to "mock" if omitted.
+}
+
+// GetProvider returns the provider for this target, defaulting to "mock" if unset.
+func (bt BackendTarget) GetProvider() string {
+	if bt.Provider == "" {
+		return "mock"
+	}
+	return bt.Provider
 }
 
 // ShadowTarget represents a target LLM model that receives mirrored traffic.
@@ -111,6 +120,27 @@ func (cm *ConfigManager) GetRouteRule(routeKey string) (RouteRule, bool) {
 
 	rule, exists := cm.config[routeKey]
 	return rule, exists
+}
+
+// HasRoutes returns true if the config has at least one route configured.
+// Used by the readiness probe to verify the gateway is ready to serve traffic.
+func (cm *ConfigManager) HasRoutes() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.config) > 0
+}
+
+// GetAllRouteRules returns a snapshot of all route rules, keyed by route name.
+// Used during startup to register model-to-provider mappings in the ClientRegistry.
+func (cm *ConfigManager) GetAllRouteRules() map[string]RouteRule {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	snapshot := make(map[string]RouteRule, len(cm.config))
+	for k, v := range cm.config {
+		snapshot[k] = v
+	}
+	return snapshot
 }
 
 // UpdateCanaryWeight dynamically updates the weight of a primary target and saves the config.

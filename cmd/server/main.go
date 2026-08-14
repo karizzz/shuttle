@@ -10,11 +10,13 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/karizzz/shuttle/internal/eval"
@@ -29,7 +31,18 @@ type server struct {
 }
 
 func (s *server) GenerateResponse(ctx context.Context, req *pb.InferenceRequest) (*pb.InferenceResponse, error) {
-	result, err := s.router.Route(ctx, req.RouteKey, req.Prompt, req.Temperature, req.MaxTokens)
+	// Extract routing overrides from gRPC metadata (Story 7.1 + 7.2)
+	opts := gateway.RouteOptions{}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("x-model-version"); len(vals) > 0 {
+			opts.ModelOverride = vals[0]
+		}
+		if vals := md.Get("x-shadow-disable"); len(vals) > 0 && strings.EqualFold(vals[0], "true") {
+			opts.DisableShadow = true
+		}
+	}
+
+	result, err := s.router.Route(ctx, req.RouteKey, req.Prompt, req.Temperature, req.MaxTokens, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -60,22 +73,54 @@ func main() {
 	}
 	log.Printf("[SYSTEM] Loaded routing configuration from %s", *configFile)
 
-	// 2. Initialize Mock LLM Client
+	// 2. Initialize LLM Clients via ClientRegistry (Story 6.1 + 6.2)
 	mockLLM := gateway.NewMockLLMClient()
-	log.Println("[SYSTEM] Initialized Mock LLM client")
+	clientRegistry := gateway.NewClientRegistry(mockLLM)
+	clientRegistry.RegisterProvider("mock", mockLLM)
+	log.Println("[SYSTEM] Registered provider: mock")
+
+	// If OPENAI_API_KEY is set, register the real OpenAI provider
+	if apiKey := os.Getenv("OPENAI_API_KEY"); apiKey != "" {
+		openaiClient := &gateway.RealOpenAIClient{APIKey: apiKey}
+		clientRegistry.RegisterProvider("openai", openaiClient)
+		log.Println("[SYSTEM] Registered provider: openai (OPENAI_API_KEY detected)")
+	} else {
+		log.Println("[SYSTEM] OPENAI_API_KEY not set — all backends will use mock client")
+	}
+
+	// Auto-register model-to-provider mappings from config
+	for routeKey, rule := range configManager.GetAllRouteRules() {
+		for _, primary := range rule.Primaries {
+			provider := primary.GetProvider()
+			clientRegistry.RegisterModel(primary.Model, provider)
+			log.Printf("[SYSTEM] Route '%s': model '%s' → provider '%s'", routeKey, primary.Model, provider)
+		}
+		for _, shadow := range rule.Shadows {
+			// Shadow targets don't have a provider field — they always use mock by default.
+			// If a shadow model name matches a registered provider model, the registry fallback handles it.
+			clientRegistry.RegisterModel(shadow.Model, "mock")
+		}
+	}
 
 	// 3. Create Evaluation Channel (buffer size configurable via --eval-chan-size flag)
 	evalChan := make(chan gateway.EvalRequest, *evalChanSize)
 
-	// 4. Create Router
-	router := gateway.NewRouter(configManager, mockLLM, evalChan)
+	// 4. Create Router (uses ClientRegistry as the LLMClient)
+	router := gateway.NewRouter(configManager, clientRegistry, evalChan)
 
 	// 5. Initialize & Start Rollback Controller
 	rollbackController := eval.NewRollbackController(configManager, evalChan)
 	rollbackController.Start()
 
-	// 6. Expose HTTP endpoints (Prometheus /metrics + Admin control endpoints for the mock)
-	http.Handle("/metrics", promhttp.Handler())
+	// 6. Set up HTTP server with all endpoints
+	mux := http.NewServeMux()
+
+	// Prometheus metrics endpoint
+	mux.Handle("/metrics", promhttp.Handler())
+
+	// OpenAI-compatible REST API + health checks (Story 1.1 + 1.2)
+	httpHandler := gateway.NewHTTPHandler(router, configManager)
+	httpHandler.RegisterRoutes(mux)
 
 	// WARNING: Admin endpoints have no authentication. These are intended for local
 	// development and testing only. Do NOT expose these in production without adding
@@ -83,7 +128,7 @@ func main() {
 	//
 	// Admin endpoint to inject error rates to test rollbacks
 	// Example: http://localhost:8080/admin/mock?model=gpt-4o-canary&error_rate=0.5&drift_rate=0.8&latency_ms=200
-	http.HandleFunc("/admin/mock", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/admin/mock", func(w http.ResponseWriter, r *http.Request) {
 		model := r.URL.Query().Get("model")
 		if model == "" {
 			http.Error(w, "model parameter is required", http.StatusBadRequest)
@@ -138,7 +183,7 @@ func main() {
 	// Note: This reloads the ConfigManager's in-memory config from disk but does NOT reset
 	// in-flight routing state or sliding windows in the rollback controller. Existing window
 	// metrics will continue to accumulate against the new configuration.
-	http.HandleFunc("/admin/reload", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/admin/reload", func(w http.ResponseWriter, r *http.Request) {
 		if err := configManager.Load(); err != nil {
 			http.Error(w, fmt.Sprintf("failed to reload config: %v", err), http.StatusInternalServerError)
 			return
@@ -149,8 +194,9 @@ func main() {
 
 	go func() {
 		addr := ":" + *httpPort
-		log.Printf("[HTTP] Admin & Metrics server listening on http://localhost%s", addr)
-		if err := http.ListenAndServe(addr, nil); err != nil {
+		log.Printf("[HTTP] API & Metrics server listening on http://localhost%s", addr)
+		log.Printf("[HTTP] Endpoints: /v1/chat/completions, /healthz, /readyz, /metrics, /admin/*")
+		if err := http.ListenAndServe(addr, mux); err != nil {
 			log.Printf("[HTTP] Error running server: %v", err)
 		}
 	}()
