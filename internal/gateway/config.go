@@ -4,13 +4,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 )
 
 // BackendTarget represents a target LLM model and its routing weight.
 type BackendTarget struct {
-	Model  string `json:"model"`  // The backend model name (e.g. "gpt-4o-prod")
-	Weight int    `json:"weight"` // Traffic weight (e.g. 90 for 90%). Sum of weights for all primaries in a route must be > 0.
+	Model    string `json:"model"`              // The backend model name (e.g. "gpt-4o-prod")
+	Weight   int    `json:"weight"`             // Traffic weight (e.g. 90 for 90%). Sum of weights for all primaries in a route must be > 0.
+	Provider string `json:"provider,omitempty"` // LLM provider: "openai", "mock". Defaults to "mock" if omitted.
+}
+
+// GetProvider returns the provider for this target, defaulting to "mock" if unset.
+func (bt BackendTarget) GetProvider() string {
+	if bt.Provider == "" {
+		return "mock"
+	}
+	return bt.Provider
 }
 
 // ShadowTarget represents a target LLM model that receives mirrored traffic.
@@ -82,6 +92,20 @@ func (cm *ConfigManager) Load() error {
 		return err
 	}
 
+	seenProviders := make(map[string]string)
+	for routeKey, rule := range newConfig {
+		for _, primary := range rule.Primaries {
+			provider := primary.GetProvider()
+			if provider != "mock" && provider != "openai" {
+				return fmt.Errorf("unsupported provider '%s' for model '%s' in route '%s' (supported: mock, openai)", provider, primary.Model, routeKey)
+			}
+			if prev, exists := seenProviders[primary.Model]; exists && prev != provider {
+				return fmt.Errorf("conflicting providers for model '%s': '%s' vs '%s'", primary.Model, prev, provider)
+			}
+			seenProviders[primary.Model] = provider
+		}
+	}
+
 	cm.config = newConfig
 	return nil
 }
@@ -104,13 +128,42 @@ func (cm *ConfigManager) save() error {
 	return os.WriteFile(cm.filePath, data, 0644)
 }
 
-// GetRouteRule returns a copy of the routing rules for a given route key.
+func cloneRouteRule(r RouteRule) RouteRule {
+	return RouteRule{
+		Primaries: slices.Clone(r.Primaries),
+		Shadows:   slices.Clone(r.Shadows),
+	}
+}
+
+// GetRouteRule returns a deep-copied snapshot of the routing rules for a given route key.
 func (cm *ConfigManager) GetRouteRule(routeKey string) (RouteRule, bool) {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 
 	rule, exists := cm.config[routeKey]
-	return rule, exists
+	if !exists {
+		return RouteRule{}, false
+	}
+	return cloneRouteRule(rule), true
+}
+
+// HasRoutes returns true if the config has at least one route configured.
+func (cm *ConfigManager) HasRoutes() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.config) > 0
+}
+
+// GetAllRouteRules returns a deep-copied snapshot of all route rules, keyed by route name.
+func (cm *ConfigManager) GetAllRouteRules() map[string]RouteRule {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	snapshot := make(map[string]RouteRule, len(cm.config))
+	for k, v := range cm.config {
+		snapshot[k] = cloneRouteRule(v)
+	}
+	return snapshot
 }
 
 // UpdateCanaryWeight dynamically updates the weight of a primary target and saves the config.
