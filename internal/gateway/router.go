@@ -2,12 +2,21 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+)
+
+var (
+	// ErrRouteNotFound is returned when a requested route key is not configured.
+	ErrRouteNotFound = errors.New("route not found")
+	// ErrInvalidModelOverride is returned when X-Model-Version names a model not in the route's primaries.
+	ErrInvalidModelOverride = errors.New("invalid model override")
 )
 
 // RouteResult encapsulates the output of a routed LLM request.
@@ -36,37 +45,67 @@ type EvalRequest struct {
 	ShadowDur    time.Duration
 }
 
+// RouteOptions contains optional per-request routing overrides.
+// These are typically populated from HTTP headers or gRPC metadata.
+type RouteOptions struct {
+	ModelOverride  string // If set, bypass weighted selection and route directly to this model (from X-Model-Version header)
+	DisableShadow  bool   // If true, skip all shadow dispatch for this request (from X-Shadow-Disable header)
+}
+
 // Router coordinates model requests, traffic splitting, and async shadowing.
 type Router struct {
 	configManager *ConfigManager
 	client        LLMClient
 	evalChannel   chan<- EvalRequest // Channel to push evaluations to the controller
-	rng           *rand.Rand        // Local seeded RNG for thread-safe randomness
+	shadowWG      sync.WaitGroup
 }
 
-// NewRouter creates a new Router with a seeded local random generator.
+// NewRouter creates a new Router.
 func NewRouter(cm *ConfigManager, client LLMClient, evalChan chan<- EvalRequest) *Router {
 	return &Router{
 		configManager: cm,
 		client:        client,
 		evalChannel:   evalChan,
-		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
-// Route handles the logic of selecting the primary target, executing it, and shadowing asynchronously.
-func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp float32, maxTokens uint32) (*RouteResult, error) {
+// WaitShadows blocks until all in-flight asynchronous shadow goroutines complete.
+// Call this after stopping ingress servers and before closing evalChannel.
+func (r *Router) WaitShadows() {
+	r.shadowWG.Wait()
+}
+
+// Route selects the primary target, executes it synchronously, and dispatches shadow calls asynchronously.
+func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp float32, maxTokens uint32, opt RouteOptions) (*RouteResult, error) {
 	requestID := uuid.New().String()
 
 	rule, exists := r.configManager.GetRouteRule(routeKey)
 	if !exists {
-		return &RouteResult{RequestID: requestID}, fmt.Errorf("route key '%s' not configured", routeKey)
+		return &RouteResult{RequestID: requestID}, fmt.Errorf("%w: '%s' not configured", ErrRouteNotFound, routeKey)
 	}
 
-	// Select Primary Backend using weighted random selection
-	primaryTarget, err := r.selectPrimary(rule.Primaries)
-	if err != nil {
-		return &RouteResult{RequestID: requestID}, fmt.Errorf("failed to select primary backend: %v", err)
+	// Select Primary Backend: use override if provided, otherwise weighted random selection
+	var primaryTarget string
+	var err error
+	if opt.ModelOverride != "" {
+		// Validate that the override model exists in the route's primaries
+		found := false
+		for _, p := range rule.Primaries {
+			if p.Model == opt.ModelOverride {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return &RouteResult{RequestID: requestID}, fmt.Errorf("%w: '%s' not found in primaries for route '%s'", ErrInvalidModelOverride, opt.ModelOverride, routeKey)
+		}
+		primaryTarget = opt.ModelOverride
+		log.Printf("[ROUTE] Request %s: using model override %s", requestID[:8], primaryTarget)
+	} else {
+		primaryTarget, err = r.selectPrimary(rule.Primaries)
+		if err != nil {
+			return &RouteResult{RequestID: requestID}, fmt.Errorf("failed to select primary backend: %w", err)
+		}
 	}
 
 	// Execute Primary LLM Request (Synchronously)
@@ -113,53 +152,56 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 		}
 	}
 
-	// Dispatch Shadow LLM Requests (Asynchronously)
-	for _, shadow := range rule.Shadows {
-		// Roll the dice based on SampleRate
-		if r.rng.Float64() <= shadow.SampleRate {
-			// Spawn non-blocking background worker
-			go func(shTarget ShadowTarget) {
-				defer func() {
-					if rec := recover(); rec != nil {
-						log.Printf("[RECOVERY] Panic prevented in shadow execution: %v", rec)
+	// Dispatch Shadow LLM Requests (Asynchronously) — unless disabled via header
+	if !opt.DisableShadow {
+		for _, shadow := range rule.Shadows {
+			// Roll the dice based on SampleRate; rand.Float64() is in [0.0, 1.0)
+			if rand.Float64() < shadow.SampleRate {
+				r.shadowWG.Add(1)
+				go func(shTarget ShadowTarget) {
+					defer r.shadowWG.Done()
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[RECOVERY] Panic prevented in shadow execution: %v", rec)
+						}
+					}()
+
+					// We intentionally use context.Background() instead of the request ctx here.
+					// Shadow requests are "fire-and-forget": even if the client disconnects and
+					// the primary ctx is cancelled, we still want the shadow request to complete
+					// so we can collect quality metrics and evaluate the candidate model.
+					shadowCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+
+					shadowStart := time.Now()
+					shadowText, shadowTokens, shadowErr := r.client.Generate(shadowCtx, prompt, shTarget.Model, temp, maxTokens)
+					shadowDur := time.Since(shadowStart)
+
+					// Record metrics for the shadow request
+					RecordRequestMetrics(routeKey, shTarget.Model, "shadow", shadowDur, shadowTokens, shadowErr)
+
+					// Push results to evaluation engine
+					select {
+					case r.evalChannel <- EvalRequest{
+						RequestID:     requestID,
+						RouteKey:      routeKey,
+						Prompt:        prompt,
+						PrimaryModel:  primaryTarget,
+						PrimaryText:   primaryText,
+						PrimaryTokens: primaryTokens,
+						PrimaryDur:    primaryDur,
+						ShadowModel:   shTarget.Model,
+						ShadowText:    shadowText,
+						ShadowTokens:  shadowTokens,
+						ShadowErr:     shadowErr,
+						ShadowDur:     shadowDur,
+					}:
+					default:
+						// Evaluation channel full, drop evaluation to avoid blocking shadow goroutine
+						log.Printf("[WARN] Eval channel full, dropped shadow eval for request %s", requestID)
 					}
-				}()
-
-				// We intentionally use context.Background() instead of the request ctx here.
-				// Shadow requests are "fire-and-forget": even if the client disconnects and
-				// the primary ctx is cancelled, we still want the shadow request to complete
-				// so we can collect quality metrics and evaluate the candidate model.
-				shadowCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-
-				shadowStart := time.Now()
-				shadowText, shadowTokens, shadowErr := r.client.Generate(shadowCtx, prompt, shTarget.Model, temp, maxTokens)
-				shadowDur := time.Since(shadowStart)
-
-				// Record metrics for the shadow request
-				RecordRequestMetrics(routeKey, shTarget.Model, "shadow", shadowDur, shadowTokens, shadowErr)
-
-				// Push results to evaluation engine
-				select {
-				case r.evalChannel <- EvalRequest{
-					RequestID:     requestID,
-					RouteKey:      routeKey,
-					Prompt:        prompt,
-					PrimaryModel:  primaryTarget,
-					PrimaryText:   primaryText,
-					PrimaryTokens: primaryTokens,
-					PrimaryDur:    primaryDur,
-					ShadowModel:   shTarget.Model,
-					ShadowText:    shadowText,
-					ShadowTokens:  shadowTokens,
-					ShadowErr:     shadowErr,
-					ShadowDur:     shadowDur,
-				}:
-				default:
-					// Evaluation channel full, drop evaluation to avoid blocking shadow goroutine
-					log.Printf("[WARN] Eval channel full, dropped shadow eval for request %s", requestID)
-				}
-			}(shadow)
+				}(shadow)
+			}
 		}
 	}
 
@@ -171,19 +213,19 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 	}, nil
 }
 
-// selectPrimary selects a target based on relative weights using the router's local RNG.
+// selectPrimary selects a target based on relative weights.
 func (r *Router) selectPrimary(targets []BackendTarget) (string, error) {
 	totalWeight := 0
 	for _, t := range targets {
 		totalWeight += t.Weight
 	}
 
-	if totalWeight == 0 {
+	if totalWeight <= 0 {
 		return "", fmt.Errorf("no primary targets with weight > 0")
 	}
 
 	// Generate random int in [0, totalWeight)
-	roll := r.rng.Intn(totalWeight)
+	roll := rand.IntN(totalWeight)
 	currentSum := 0
 	for _, t := range targets {
 		currentSum += t.Weight
