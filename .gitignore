@@ -1,9 +1,14 @@
 # Binaries
 /server
 /client
+/bin/
 
 # Dynamic configuration files
 config.json
 
 # OS files
 .DS_Store
+
+# Local agent rules & skills
+/AGENTS.md
+/.agents/
