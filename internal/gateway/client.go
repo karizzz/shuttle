@@ -240,3 +240,66 @@ func (r *RealOpenAIClient) Generate(ctx context.Context, prompt string, model st
 
 	return apiResp.Choices[0].Message.Content, apiResp.Usage.TotalTokens, nil
 }
+
+// ClientRegistry implements LLMClient and delegates to the correct provider-specific client
+// based on per-model provider mappings. This allows the Router to use a single LLMClient
+// interface while transparently routing to mock, OpenAI, or other backends.
+type ClientRegistry struct {
+	mu        sync.RWMutex
+	providers map[string]LLMClient // provider name -> client instance (e.g., "openai" -> RealOpenAIClient)
+	models    map[string]string    // model name -> provider name
+	fallback  LLMClient            // fallback client if model is not registered
+}
+
+// NewClientRegistry creates a registry with a fallback client (typically MockLLMClient).
+func NewClientRegistry(fallback LLMClient) *ClientRegistry {
+	return &ClientRegistry{
+		providers: make(map[string]LLMClient),
+		models:    make(map[string]string),
+		fallback:  fallback,
+	}
+}
+
+// RegisterProvider registers a named provider with its LLMClient implementation.
+func (cr *ClientRegistry) RegisterProvider(name string, client LLMClient) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.providers[name] = client
+}
+
+// RegisterModel maps a model name to a provider. The provider must have been registered
+// via RegisterProvider, or the fallback client will be used at generation time.
+func (cr *ClientRegistry) RegisterModel(model string, provider string) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.models[model] = provider
+}
+
+// SyncModels atomically replaces all model-to-provider mappings, clearing stale entries on config reload.
+func (cr *ClientRegistry) SyncModels(models map[string]string) {
+	next := make(map[string]string, len(models))
+	for m, p := range models {
+		next[m] = p
+	}
+	cr.mu.Lock()
+	cr.models = next
+	cr.mu.Unlock()
+}
+
+// Generate delegates to the appropriate provider client for the given model.
+// If the model's provider is not registered, falls back to the default client.
+func (cr *ClientRegistry) Generate(ctx context.Context, prompt string, model string, temp float32, maxTokens uint32) (string, uint32, error) {
+	cr.mu.RLock()
+	providerName, exists := cr.models[model]
+	var client LLMClient
+	if exists {
+		client = cr.providers[providerName]
+	}
+	cr.mu.RUnlock()
+
+	if client == nil {
+		client = cr.fallback
+	}
+	return client.Generate(ctx, prompt, model, temp, maxTokens)
+}
+

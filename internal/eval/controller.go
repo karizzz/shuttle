@@ -188,8 +188,12 @@ func (rc *RollbackController) processRequest(req gateway.EvalRequest) {
 	}
 
 	totalSamples := len(win.Requests)
+	shortID := req.RequestID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
 	log.Printf("[SHADOW EVAL] Request %s - Route: %s | Primary (%s) vs Shadow (%s) | Jaccard: %.2f | Levenshtein: %.2f | Samples: %d",
-		req.RequestID[:8], req.RouteKey, req.PrimaryModel, req.ShadowModel, jaccard, levenshtein, totalSamples)
+		shortID, req.RouteKey, req.PrimaryModel, req.ShadowModel, jaccard, levenshtein, totalSamples)
 
 	// Check safety if we have minimum samples
 	if totalSamples >= rc.minSamples {
