@@ -1,0 +1,13 @@
+.git
+.gitignore
+.DS_Store
+.agents
+AGENTS.md
+bin
+docs
+grafana
+scripts
+config.json
+docker-compose.yml
+prometheus.yml
+README.md

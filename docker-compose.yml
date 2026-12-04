@@ -1,16 +1,42 @@
-version: '3.8'
-
 services:
+  shuttle-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: shuttle-server
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+    restart: unless-stopped
+
+  shuttle-client:
+    build:
+      context: .
+      dockerfile: Dockerfile.client
+    container_name: shuttle-client
+    depends_on:
+      shuttle-server:
+        condition: service_healthy
+    restart: unless-stopped
+
   prometheus:
     image: prom/prometheus:latest
     container_name: shuttle-prometheus
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
-      # - prometheus_data:/prometheus # Uncomment to persist metrics across container restarts
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "9090:9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    depends_on:
+      shuttle-server:
+        condition: service_healthy
     restart: unless-stopped
 
   grafana:
@@ -19,14 +45,14 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin # WARNING: Change this password for any non-local deployment!
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_ALLOW_SIGN_UP=false
-    extra_hosts:
-      - "host.docker.internal:host-gateway" # Ensures Grafana can reach Shuttle metrics if Shuttle is on the host
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/shuttle.json
     volumes:
-      # - grafana_data:/var/lib/grafana # Uncomment to persist dashboards across container restarts
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
     restart: unless-stopped
-
-# volumes:
-#   prometheus_data:
-#   grafana_data:
