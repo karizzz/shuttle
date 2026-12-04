@@ -1,15 +1,10 @@
 global:
-  scrape_interval: 2s # Very frequent for demo purposes. In production, consider 15s or 30s.
+  scrape_interval: 2s
   evaluation_interval: 2s
 
 scrape_configs:
   - job_name: 'shuttle-gateway'
     static_configs:
-      # Note: If Shuttle is running both locally and in Docker, having both targets active may lead to double-counting.
-      # Comment out the one that is not actively being used for the demo.
-      - targets: ['host.docker.internal:8080'] # When running Prometheus in Docker and Shuttle locally
+      - targets: ['shuttle-server:8080']
         labels:
-          group: 'production'
-      - targets: ['shuttle:8080'] # If running Shuttle in Docker
-        labels:
-          group: 'docker'
+          service: 'shuttle-server'
