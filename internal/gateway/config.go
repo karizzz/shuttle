@@ -166,12 +166,15 @@ func (cm *ConfigManager) GetAllRouteRules() map[string]RouteRule {
 	return snapshot
 }
 
-// UpdateCanaryWeight dynamically updates the weight of a primary target and saves the config.
-// E.g. UpdateCanaryWeight("customer-support", "gpt-4o-canary", 0) -> drops canary traffic to 0.
+// UpdateCanaryWeight sets modelName's weight and splits the remaining 100-newWeight across the
+// other primaries in proportion to their current weights, then saves the config.
+// Integer rounding leftovers go to the highest-weight peer (first in config order on a tie),
+// so weights always sum to 100. Peers at 0 stay at 0, with one exception: if every other
+// primary is at 0, the first of them in config order takes the whole remainder.
+// Callers pass 0 <= newWeight <= 100. On a single-primary route only that model's weight changes.
 //
-// NOTE: The weight rebalancing logic currently assumes a 2-model primary setup (e.g. prod + canary).
-// For routes with 3+ primaries, this function should be extended to distribute remaining weight
-// proportionally across all other models instead of assigning 100 - newWeight to each.
+// Weights change in memory before the save, so a rollback takes effect even when the config
+// file cannot be written. In that case the returned error says the change was not persisted.
 func (cm *ConfigManager) UpdateCanaryWeight(routeKey string, modelName string, newWeight int) error {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -180,50 +183,47 @@ func (cm *ConfigManager) UpdateCanaryWeight(routeKey string, modelName string, n
 	if !exists {
 		return fmt.Errorf("route key %s not found", routeKey)
 	}
-
-	// Find the model in primaries and update it
-	found := false
-	targetIndex := -1
-	for i, primary := range rule.Primaries {
-		if primary.Model == modelName {
-			rule.Primaries[i].Weight = newWeight
-			targetIndex = i
-			found = true
-			break
-		}
-	}
-
-	if !found {
+	primaries := rule.Primaries
+	target := slices.IndexFunc(primaries, func(p BackendTarget) bool { return p.Model == modelName })
+	if target < 0 {
 		return fmt.Errorf("model %s not found in primaries for route %s", modelName, routeKey)
 	}
+	primaries[target].Weight = newWeight
 
-	// Adjust the other primary models so weights remain balanced.
-	// Rollback: if we drop candidate to 0, restore production model(s) to 100%.
-	if newWeight == 0 {
-		for i := range rule.Primaries {
-			if rule.Primaries[i].Model != modelName {
-				rule.Primaries[i].Weight = 100
-			}
+	remaining := 100 - newWeight
+	peerTotal, firstPeer, largestPeer := 0, -1, -1
+	for i, p := range primaries {
+		if i == target {
+			continue
 		}
-	} else if newWeight == 100 {
-		// Promotion: if we promote candidate to 100%, drop all others to 0%.
-		for i := range rule.Primaries {
-			if rule.Primaries[i].Model != modelName {
-				rule.Primaries[i].Weight = 0
-			}
+		if firstPeer < 0 {
+			firstPeer = i
 		}
-	} else {
-		// General case: assumes 2-model split. Sets the other model to (100 - newWeight).
-		for i := range rule.Primaries {
-			if i != targetIndex {
-				rule.Primaries[i].Weight = 100 - newWeight
-				if rule.Primaries[i].Weight < 0 {
-					rule.Primaries[i].Weight = 0
-				}
-			}
+		if largestPeer < 0 || p.Weight > primaries[largestPeer].Weight {
+			largestPeer = i
 		}
+		peerTotal += p.Weight
 	}
 
-	cm.config[routeKey] = rule
-	return cm.save()
+	switch {
+	case firstPeer < 0:
+		// Single-primary route: no peers to rebalance.
+	case peerTotal == 0:
+		primaries[firstPeer].Weight = remaining
+	default:
+		assigned := 0
+		for i := range primaries {
+			if i == target {
+				continue
+			}
+			primaries[i].Weight = primaries[i].Weight * remaining / peerTotal
+			assigned += primaries[i].Weight
+		}
+		primaries[largestPeer].Weight += remaining - assigned
+	}
+
+	if err := cm.save(); err != nil {
+		return fmt.Errorf("weights for route %s updated in memory but not persisted: %w", routeKey, err)
+	}
+	return nil
 }
