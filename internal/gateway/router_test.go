@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func newTestRouter(t *testing.T, cfgJSON string, client LLMClient) (*Router, chan EvalRequest) {
@@ -240,4 +242,60 @@ func TestRouter_ContextCancellationAndConcurrency(t *testing.T) {
 	router.WaitShadows()
 	close(evalCh)
 	<-done
+}
+
+func TestRouter_EvalDroppedTotal(t *testing.T) {
+	const cfg = `{
+		"drop-route": {
+			"primaries": [
+				{"model": "gpt-4o-prod", "weight": 50},
+				{"model": "gpt-4o-canary", "weight": 50}
+			],
+			"shadows": [{"model": "haiku-shadow", "sample_rate": 1.0}]
+		}
+	}`
+	tests := []struct {
+		name        string
+		client      *stubLLMClient
+		wantPrimary float64
+		wantShadow  float64
+	}{
+		{
+			name:        "primary success drops primary and shadow evals",
+			client:      &stubLLMClient{response: "ok", tokens: 1},
+			wantPrimary: 1,
+			wantShadow:  1,
+		},
+		{
+			name:        "primary error drops primary eval and skips shadows",
+			client:      &stubLLMClient{err: errors.New("backend down")},
+			wantPrimary: 1,
+			wantShadow:  0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cm, err := NewConfigManager(writeTempConfig(t, cfg))
+			if err != nil {
+				t.Fatalf("NewConfigManager() error = %v", err)
+			}
+			// An unbuffered channel with no reader is always full for a non-blocking send.
+			router := NewRouter(cm, tc.client, make(chan EvalRequest))
+
+			primary := EvalDroppedTotal.WithLabelValues("drop-route", "primary")
+			shadow := EvalDroppedTotal.WithLabelValues("drop-route", "shadow")
+			primaryBefore, shadowBefore := testutil.ToFloat64(primary), testutil.ToFloat64(shadow)
+
+			_, _ = router.Route(context.Background(), "drop-route", "hello", 0.7, 10, RouteOptions{})
+			router.WaitShadows()
+
+			if got := testutil.ToFloat64(primary) - primaryBefore; got != tc.wantPrimary {
+				t.Errorf("primary drops = %v, want %v", got, tc.wantPrimary)
+			}
+			if got := testutil.ToFloat64(shadow) - shadowBefore; got != tc.wantShadow {
+				t.Errorf("shadow drops = %v, want %v", got, tc.wantShadow)
+			}
+		})
+	}
 }
