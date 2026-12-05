@@ -4,6 +4,8 @@
 SHUTTLE_HOST ?= http://localhost:8080
 GRPC_ADDR ?= localhost:50051
 CONFIG_FILE ?= config.json
+# Sent on /admin/* calls only when SHUTTLE_ADMIN_TOKEN is set in the environment.
+ADMIN_AUTH = $(if $(SHUTTLE_ADMIN_TOKEN),-H "Authorization: Bearer $(SHUTTLE_ADMIN_TOKEN)")
 
 help: ## Show available Shuttle commands
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -59,14 +61,14 @@ curl-no-shadow: ## Send a request with shadow mirroring disabled
 		-H "X-Shadow-Disable: true" \
 		-d '{"model":"customer-support","messages":[{"role":"user","content":"Sensitive prompt without shadowing"}]}' | python3 -m json.tool
 
-inject-fault: ## Inject 50% error rate into gpt-4o-canary to trigger rollback
-	@curl -sf "$(SHUTTLE_HOST)/admin/mock?model=gpt-4o-canary&error_rate=0.5" && echo ""
+inject-fault: ## Inject 80% error rate into gpt-4o-canary to trigger rollback
+	@curl -sf -X POST $(ADMIN_AUTH) "$(SHUTTLE_HOST)/admin/mock?model=gpt-4o-canary&error_rate=0.8" && echo ""
 
 reset-fault: ## Reset mock fault injection on gpt-4o-canary
-	@curl -sf "$(SHUTTLE_HOST)/admin/mock?model=gpt-4o-canary&error_rate=0&drift_rate=0&latency_ms=0" && echo ""
+	@curl -sf -X POST $(ADMIN_AUTH) "$(SHUTTLE_HOST)/admin/mock?model=gpt-4o-canary&error_rate=0&drift_rate=0&latency_ms=0" && echo ""
 
 reload-config: ## Reload config.json from disk without restarting
-	@curl -sf "$(SHUTTLE_HOST)/admin/reload" && echo ""
+	@curl -sf -X POST $(ADMIN_AUTH) "$(SHUTTLE_HOST)/admin/reload" && echo ""
 
 demo: ## Run the automated fault-injection rollback demo script
 	./scripts/demo.sh
