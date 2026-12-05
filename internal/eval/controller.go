@@ -243,8 +243,9 @@ func (rc *RollbackController) triggerRollback(routeKey string, model string, rea
 		return
 	}
 
-	// Note: We release rc.mu before this call. UpdateCanaryWeight acquires its own
-	// lock (cm.mu) internally, so there is no double-locking concern here.
+	// Lock order is rc.mu -> cm.mu: processRequest holds rc.mu for the whole call, and
+	// UpdateCanaryWeight takes cm.mu. The order is acyclic because ConfigManager never
+	// calls back into RollbackController.
 	err := rc.configManager.UpdateCanaryWeight(routeKey, model, 0)
 	if err != nil {
 		log.Printf("[ERROR] Failed to rollback canary weight: %v", err)
@@ -265,7 +266,7 @@ func (rc *RollbackController) triggerPromotion(routeKey string, model string, av
 		return
 	}
 
-	// Note: Same lock boundary as triggerRollback — UpdateCanaryWeight manages its own locking.
+	// Same lock order as triggerRollback: rc.mu is held, UpdateCanaryWeight takes cm.mu.
 	err := rc.configManager.UpdateCanaryWeight(routeKey, model, 100)
 	if err != nil {
 		log.Printf("[ERROR] Failed to promote candidate: %v", err)
