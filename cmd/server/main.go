@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -126,76 +125,7 @@ func main() {
 	httpHandler := gateway.NewHTTPHandler(router, configManager)
 	httpHandler.RegisterRoutes(mux)
 
-	// WARNING: Admin endpoints have no authentication. These are intended for local
-	// development and testing only. Do NOT expose these in production without adding
-	// proper authentication/authorization middleware.
-	//
-	// Admin endpoint to inject error rates to test rollbacks
-	// Example: http://localhost:8080/admin/mock?model=gpt-4o-canary&error_rate=0.5&drift_rate=0.8&latency_ms=200
-	mux.HandleFunc("/admin/mock", func(w http.ResponseWriter, r *http.Request) {
-		model := r.URL.Query().Get("model")
-		if model == "" {
-			http.Error(w, "model parameter is required", http.StatusBadRequest)
-			return
-		}
-
-		errRateStr := r.URL.Query().Get("error_rate")
-		driftRateStr := r.URL.Query().Get("drift_rate")
-		latencyStr := r.URL.Query().Get("latency_ms")
-
-		// Retrieve current configuration or apply default
-		config := &gateway.MockModelConfig{}
-
-		if errRateStr != "" {
-			val, err := strconv.ParseFloat(errRateStr, 64)
-			if err != nil {
-				http.Error(w, "invalid error_rate value", http.StatusBadRequest)
-				return
-			}
-			config.ErrorRate = val
-		}
-
-		if driftRateStr != "" {
-			val, err := strconv.ParseFloat(driftRateStr, 64)
-			if err != nil {
-				http.Error(w, "invalid drift_rate value", http.StatusBadRequest)
-				return
-			}
-			config.DriftRate = val
-		}
-
-		if latencyStr != "" {
-			val, err := strconv.Atoi(latencyStr)
-			if err != nil {
-				http.Error(w, "invalid latency_ms value", http.StatusBadRequest)
-				return
-			}
-			config.Latency = time.Duration(val) * time.Millisecond
-		}
-
-		mockLLM.SetConfig(model, config)
-
-		log.Printf("[ADMIN] Updated configuration for mock model %s: latency=%v error_rate=%.2f drift_rate=%.2f",
-			model, config.Latency, config.ErrorRate, config.DriftRate)
-
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "Successfully updated mock settings for %s:\nLatency: %v\nError Rate: %.2f\nDrift Rate: %.2f\n",
-			model, config.Latency, config.ErrorRate, config.DriftRate)
-	})
-
-	// Add dynamic config reload endpoint.
-	// Note: This reloads the ConfigManager's in-memory config from disk but does NOT reset
-	// in-flight routing state or sliding windows in the rollback controller. Existing window
-	// metrics will continue to accumulate against the new configuration.
-	mux.HandleFunc("/admin/reload", func(w http.ResponseWriter, r *http.Request) {
-		if err := configManager.Load(); err != nil {
-			http.Error(w, fmt.Sprintf("failed to reload config: %v", err), http.StatusInternalServerError)
-			return
-		}
-		syncModelProviders(configManager, clientRegistry, hasOpenAIKey)
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("Successfully loaded config.json from disk"))
-	})
+	registerAdminRoutes(mux, mockLLM, configManager, clientRegistry, hasOpenAIKey, os.Getenv("SHUTTLE_ADMIN_TOKEN"))
 
 	httpServer := &http.Server{
 		Addr:    ":" + *httpPort,
