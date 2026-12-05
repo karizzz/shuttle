@@ -3,6 +3,8 @@ package gateway
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -197,6 +199,117 @@ func TestConfigManager_UpdateCanaryWeight(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConfigManager_UpdateCanaryWeightNModels(t *testing.T) {
+	tests := []struct {
+		name      string
+		primaries string
+		model     string
+		newWeight int
+		want      []int
+	}{
+		{
+			name:      "3 models: rollback splits proportionally, remainder to largest peer",
+			primaries: `{"model":"prod","weight":60},{"model":"a","weight":30},{"model":"canary","weight":10}`,
+			model:     "canary",
+			newWeight: 0,
+			want:      []int{67, 33, 0},
+		},
+		{
+			name:      "4 models: intermediate weight scales peers to the remaining 80",
+			primaries: `{"model":"prod","weight":50},{"model":"a","weight":25},{"model":"b","weight":15},{"model":"canary","weight":10}`,
+			model:     "canary",
+			newWeight: 20,
+			want:      []int{45, 22, 13, 20},
+		},
+		{
+			name:      "3 models: promotion drops every peer to 0",
+			primaries: `{"model":"prod","weight":60},{"model":"a","weight":30},{"model":"canary","weight":10}`,
+			model:     "canary",
+			newWeight: 100,
+			want:      []int{0, 0, 100},
+		},
+		{
+			name:      "zero-weight peer stays at 0 on rollback",
+			primaries: `{"model":"prod","weight":90},{"model":"old-canary","weight":0},{"model":"canary","weight":10}`,
+			model:     "canary",
+			newWeight: 0,
+			want:      []int{100, 0, 0},
+		},
+		{
+			name:      "all peers at 0: first primary in config order takes the remainder",
+			primaries: `{"model":"prod","weight":0},{"model":"old-canary","weight":0},{"model":"promoted","weight":100}`,
+			model:     "promoted",
+			newWeight: 0,
+			want:      []int{100, 0, 0},
+		},
+		{
+			name:      "tied peers: remainder goes to the first in config order",
+			primaries: `{"model":"a","weight":1},{"model":"b","weight":1},{"model":"canary","weight":98}`,
+			model:     "canary",
+			newWeight: 1,
+			want:      []int{50, 49, 1},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTempConfig(t, `{"r":{"primaries":[`+tc.primaries+`]}}`)
+			cm, err := NewConfigManager(path)
+			if err != nil {
+				t.Fatalf("NewConfigManager() error = %v", err)
+			}
+			if err := cm.UpdateCanaryWeight("r", tc.model, tc.newWeight); err != nil {
+				t.Fatalf("UpdateCanaryWeight() error = %v", err)
+			}
+
+			reloaded, err := NewConfigManager(path)
+			if err != nil {
+				t.Fatalf("reload config after UpdateCanaryWeight: %v", err)
+			}
+			for _, mgr := range []*ConfigManager{cm, reloaded} {
+				rule, _ := mgr.GetRouteRule("r")
+				got := make([]int, len(rule.Primaries))
+				sum := 0
+				for i, p := range rule.Primaries {
+					got[i] = p.Weight
+					sum += p.Weight
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("weights = %v, want %v", got, tc.want)
+				}
+				if sum != 100 {
+					t.Errorf("weights sum = %d, want 100", sum)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigManager_UpdateCanaryWeightSaveFailure(t *testing.T) {
+	path := writeTempConfig(t, `{"r":{"primaries":[{"model":"prod","weight":90},{"model":"canary","weight":10}]}}`)
+	cm, err := NewConfigManager(path)
+	if err != nil {
+		t.Fatalf("NewConfigManager() error = %v", err)
+	}
+	// Replace the config file with a directory so the save fails.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err = cm.UpdateCanaryWeight("r", "canary", 0)
+	if err == nil || !strings.Contains(err.Error(), "not persisted") {
+		t.Fatalf("UpdateCanaryWeight() error = %v, want a 'not persisted' error", err)
+	}
+	// The rollback must still take effect in memory.
+	rule, _ := cm.GetRouteRule("r")
+	if rule.Primaries[0].Weight != 100 || rule.Primaries[1].Weight != 0 {
+		t.Errorf("in-memory weights = (%d, %d), want (100, 0)", rule.Primaries[0].Weight, rule.Primaries[1].Weight)
 	}
 }
 

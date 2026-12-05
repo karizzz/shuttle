@@ -56,6 +56,17 @@ var (
 		},
 		[]string{"route", "shadow_backend", "metric"}, // metric: "jaccard" or "levenshtein"
 	)
+
+	// EvalDroppedTotal counts EvalRequests dropped because evalChannel was full.
+	// Dropped evaluations are invisible to RollbackController, so a rising rate means
+	// rollback decisions are based on a partial sample.
+	EvalDroppedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "shuttle_eval_dropped_total",
+			Help: "Total number of evaluation requests dropped because the evaluation channel was full.",
+		},
+		[]string{"route", "type"}, // type: "primary" or "shadow"
+	)
 )
 
 // RecordRequestMetrics is called by the router after executing an LLM call.

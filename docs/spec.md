@@ -66,10 +66,12 @@ Routes are keyed by virtual route name (for example, `"customer-support"`):
    - If `"openai"` is configured for a model and `OPENAI_API_KEY` is unset, startup logs a warning and falls back to `"mock"` (or fails explicitly if strict mode is later added).
 3. **Concurrency:** All reads and writes to `ConfigManager` are protected by `sync.RWMutex`. `GetRouteRule` and `GetAllRouteRules` return safe snapshots.
 4. **Weight rebalancing (`UpdateCanaryWeight`):**
-   - Setting a model weight to `0` (rollback) restores the other primary to `100`.
-   - Setting a model weight to `100` (promotion) sets the other primary to `0`.
-   - Setting an intermediate weight `w` sets the other primary in a 2-model split to `max(0, 100-w)`.
+   - Setting a model weight to `w` (`0 <= w <= 100`) splits `100-w` across the other primaries in proportion to their current weights. Rollback (`w = 0`) and promotion (`w = 100`) are the same rule. `RollbackController` only passes `0` or `100`.
+   - Integer rounding leftovers go to the peer with the highest weight (first in config order on a tie), so weights always sum to `100`.
+   - A peer at weight `0` stays at `0`. The one exception: if every other primary is at `0`, the first of them in config order receives `100-w`.
+   - On a single-primary route, only that model's weight changes. Rolling it back to `0` leaves the route with no routable weight.
    - Unknown `routeKey` or unknown `modelName` returns a non-nil error without mutating state.
+   - Weights change in memory before the config is saved. If the save fails, the change still applies and the returned error says it was not persisted.
 
 ---
 
@@ -90,7 +92,7 @@ Routes are keyed by virtual route name (for example, `"customer-support"`):
 ### Asynchronous Shadow Dispatch
 - Fires only after a successful primary response and when `DisableShadow` is `false`.
 - Each shadow target runs in its own goroutine with panic recovery and an independent 5-second timeout (`context.Background()` so client disconnects do not abort shadow evaluation).
-- Results are pushed non-blockingly to `evalChannel` (drops with a warning log if the channel buffer is full).
+- Results are pushed non-blockingly to `evalChannel`. When the channel buffer is full, the evaluation is dropped and `shuttle_eval_dropped_total` is incremented. Primary evaluations use the same non-blocking send.
 
 ---
 
@@ -145,8 +147,15 @@ OpenAI-compatible inference ingress delegating directly to `Router.Route`.
 - Exposes Prometheus scrape metrics via `promhttp.Handler()`.
 
 #### Admin Endpoints (Local Dev / Demo Only)
-- `/admin/mock?model=<name>&error_rate=<0..1>&drift_rate=<0..1>&latency_ms=<int>` — mutates mock model fault settings at runtime.
-- `/admin/reload` — reloads `config.json` from disk.
+- `POST /admin/mock?model=<name>&error_rate=<0..1>&drift_rate=<0..1>&latency_ms=<int>` mutates mock model fault settings at runtime.
+- `POST /admin/reload` reloads `config.json` from disk.
+- **Status codes:**
+  - `200 OK`: change applied.
+  - `400 Bad Request`: missing `model` or an unparseable parameter on `/admin/mock`.
+  - `401 Unauthorized` with `WWW-Authenticate: Bearer`: `SHUTTLE_ADMIN_TOKEN` is set and the request has no matching `Authorization: Bearer <token>` header.
+  - `405 Method Not Allowed` with `Allow: POST`: any method other than `POST`.
+  - `500 Internal Server Error`: `/admin/reload` failed to load or validate `config.json`.
+- **Auth:** When `SHUTTLE_ADMIN_TOKEN` is unset, admin endpoints accept unauthenticated requests and the server logs a warning at startup. Tokens are compared in constant time.
 
 ### gRPC Service (Port `:50051`, configurable via `--grpc-port`)
 - Unary RPC: `gateway.GatewayService/GenerateResponse(InferenceRequest) returns (InferenceResponse)`.
@@ -191,6 +200,7 @@ OpenAI-compatible inference ingress delegating directly to `Router.Route`.
 | `shuttle_tokens_used_total` | Counter | `route`, `backend`, `type` |
 | `shuttle_errors_total` | Counter | `route`, `backend`, `type` |
 | `shuttle_shadow_similarity` | Gauge | `route`, `shadow_backend`, `metric` (`jaccard` or `levenshtein`) |
+| `shuttle_eval_dropped_total` | Counter | `route`, `type` (`primary` or `shadow`) |
 
 ---
 
@@ -209,7 +219,7 @@ OpenAI-compatible inference ingress delegating directly to `Router.Route`.
    - `grafana/provisioning/dashboards/dashboards.yml` loads `grafana/dashboards/shuttle.json` automatically.
    - Panels cover: Request Rate, P50/P95/P99 Latency, Error Rate, Token Usage, Shadow Similarity (threshold line at `0.75`).
 4. **Demo Script (`scripts/demo.sh`):**
-   - Runs healthy baseline -> injects `error_rate=0.5` on `gpt-4o-canary` -> waits for automatic rollback -> resets mock fault config. Supports `SHUTTLE_HOST` override.
+   - Runs healthy baseline -> injects `error_rate=0.8` on `gpt-4o-canary` -> waits for automatic rollback -> resets mock fault config. Supports `SHUTTLE_HOST` and `SHUTTLE_ADMIN_TOKEN` overrides.
 
 ---
 

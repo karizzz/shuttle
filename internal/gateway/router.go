@@ -130,6 +130,7 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 				ShadowModel:  "", // Empty string signifies primary-only tracking
 			}:
 			default:
+				EvalDroppedTotal.WithLabelValues(routeKey, "primary").Inc()
 			}
 		}
 		return &RouteResult{ModelUsed: primaryTarget, RequestID: requestID}, primaryErr
@@ -149,6 +150,7 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 			ShadowModel:   "",
 		}:
 		default:
+			EvalDroppedTotal.WithLabelValues(routeKey, "primary").Inc()
 		}
 	}
 
@@ -198,6 +200,7 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 					}:
 					default:
 						// Evaluation channel full, drop evaluation to avoid blocking shadow goroutine
+						EvalDroppedTotal.WithLabelValues(routeKey, "shadow").Inc()
 						log.Printf("[WARN] Eval channel full, dropped shadow eval for request %s", requestID)
 					}
 				}(shadow)

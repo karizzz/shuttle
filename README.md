@@ -71,7 +71,7 @@ make demo
 
 What happens:
 1. `scripts/demo.sh` verifies `/healthz` and `/readyz`, then collects 30 seconds of healthy baseline traffic (`gpt-4o-prod` at 90%, `gpt-4o-canary` at 10%).
-2. The script injects a 50% error rate into `gpt-4o-canary` via `/admin/mock` while preserving its 120ms latency.
+2. The script injects an 80% error rate into `gpt-4o-canary` via `POST /admin/mock` while preserving its 120ms latency.
 3. Within 60 seconds, `RollbackController` sees canary errors cross the 10% threshold (minimum 5 samples), logs the alert, and sets `gpt-4o-canary` weight to `0%` and `gpt-4o-prod` to `100%`.
 4. Watch the error spike and traffic shift in Grafana at `http://localhost:3000`, or follow logs with `make logs`. On exit, the script resets the mock fault settings.
 
@@ -85,8 +85,10 @@ What happens:
 | `/healthz` | `GET` | Liveness probe (`200 {"status":"ok"}`). |
 | `/readyz` | `GET` | Readiness probe (`200` when routes exist, `503` when empty). |
 | `/metrics` | `GET` | Prometheus scrape endpoint. |
-| `/admin/mock` | `GET` | Local demo fault injection (`model`, `error_rate`, `drift_rate`, `latency_ms`). |
-| `/admin/reload` | `GET` | Reloads `config.json`, validates providers, and syncs `ClientRegistry`. |
+| `/admin/mock` | `POST` | Local demo fault injection (`model`, `error_rate`, `drift_rate`, `latency_ms`). |
+| `/admin/reload` | `POST` | Reloads `config.json`, validates providers, and syncs `ClientRegistry`. |
+
+Admin endpoints return `405` on any method other than `POST`. To require a token, set `SHUTTLE_ADMIN_TOKEN` on the server. Callers then send `Authorization: Bearer <token>` or get `401`. The `make inject-fault`, `make reset-fault`, `make reload-config`, and `make demo` targets send the header when `SHUTTLE_ADMIN_TOKEN` is set in your shell.
 
 ### Request Examples
 
@@ -130,6 +132,7 @@ Omitted `provider` fields default to `"mock"`. Supported providers are `"mock"` 
 | `shuttle_tokens_used_total` | Counter | `route`, `backend`, `type` |
 | `shuttle_errors_total` | Counter | `route`, `backend`, `type` |
 | `shuttle_shadow_similarity` | Gauge | `route`, `shadow_backend`, `metric` |
+| `shuttle_eval_dropped_total` | Counter | `route`, `type` |
 
 ## Development and Testing
 
