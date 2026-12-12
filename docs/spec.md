@@ -202,6 +202,7 @@ The probability is computed on every canary request. The threshold is set high b
 3. **Shadow-only targets:** If a shadow model is not in `rule.Primaries`, rollback/promotion logs the verdict without mutating primary weights.
 4. **Window Reset:** Triggering rollback or promotion resets that model's sliding window.
 5. **Safe Logging:** Request ID formatting must never panic on short IDs (`len(id) < 8`).
+6. **Client cancellations:** A primary request that fails because the client cancelled (`context.Canceled`) is not sent to the controller. Deadline timeouts and backend errors are.
 
 ---
 

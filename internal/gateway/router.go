@@ -116,9 +116,11 @@ func (r *Router) Route(ctx context.Context, routeKey string, prompt string, temp
 	// Record telemetry metrics for the primary request
 	RecordRequestMetrics(routeKey, primaryTarget, "primary", primaryDur, primaryTokens, primaryErr)
 
-	// If the primary failed, report it to the canary controller and return early
+	// If the primary failed, report it to the canary controller and return early.
+	// A request the client cancelled says nothing about the backend, so it is not reported:
+	// a burst of disconnects must not look like a canary failure.
 	if primaryErr != nil {
-		if len(rule.Primaries) > 1 {
+		if len(rule.Primaries) > 1 && !errors.Is(ctx.Err(), context.Canceled) {
 			select {
 			case r.evalChannel <- EvalRequest{
 				RequestID:    requestID,
