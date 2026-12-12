@@ -2,7 +2,7 @@
 
 **Status:** Active Specification  
 **Module:** `github.com/karizzz/shuttle` (Go 1.26)  
-**Scope:** LLM inference gateway with weighted traffic splitting, asynchronous shadow evaluation, automated sliding-window rollbacks, Prometheus/Grafana observability, and OpenAI-compatible HTTP + gRPC ingress.
+**Scope:** LLM inference gateway with weighted traffic splitting, asynchronous shadow evaluation, automated canary analysis and shadow sliding-window rollbacks, Prometheus/Grafana observability, and OpenAI-compatible HTTP + gRPC ingress.
 
 ---
 
@@ -24,7 +24,8 @@ Client (curl / SDK / gRPC)
                                         ▼ (buffered EvalRequest channel)
                              internal/eval.RollbackController
                                ├── Jaccard + Levenshtein similarity
-                               ├── Sliding window (N=20, min=5)
+                               ├── Primary: canary vs. baseline error-rate test (N=200) + circuit breaker
+                               ├── Shadow: sliding window (N=20, min=5)
                                └── ConfigManager.UpdateCanaryWeight (0% rollback / 100% promote)
 ```
 
@@ -34,7 +35,7 @@ Client (curl / SDK / gRPC)
 | `cmd/server` | Flag parsing, dependency wiring (`ConfigManager`, `ClientRegistry`, `Router`, `RollbackController`), HTTP + gRPC servers, graceful `SIGINT`/`SIGTERM` shutdown. |
 | `cmd/client` | Configurable gRPC load generator (`--addr`, `--loop`, `--count`, `--interval-ms`, `--timeout-ms`). |
 | `internal/gateway` | Routing (`router.go`), config persistence & weight rebalancing (`config.go`), LLM clients & provider registry (`client.go`), HTTP REST & health handlers (`http.go`), Prometheus metrics (`telemetry.go`). |
-| `internal/eval` | Similarity scoring (`evaluator.go`) and sliding-window rollback/promotion controller (`controller.go`). |
+| `internal/eval` | Similarity scoring (`evaluator.go`) and canary-analysis and shadow-evaluation rollback/promotion controller (`controller.go`, `stats.go`). |
 | `proto` | Protobuf service contract (`gateway.proto`) and generated Go stubs. |
 
 ---
@@ -173,17 +174,30 @@ OpenAI-compatible inference ingress delegating directly to `Router.Route`.
 - Jaccard tokenizes lowercase words with leading/trailing punctuation stripped.
 - Levenshtein operates on `[]rune` (Unicode-safe) using rolling-row O(min(m, n)) memory.
 
-### Sliding-Window Controller (`internal/eval/controller.go`)
+### Primary Canary Controller (`internal/eval/controller.go`, `internal/eval/stats.go`)
+The controller compares each canary's error rate with the baseline's. The **baseline** is the active primary with the highest weight (first in config order on a tie). A **canary** is every other primary with `weight > 0`. A canary's comparison group is all other primaries with `weight > 0`, pooled.
+
 | Parameter | Value | Meaning |
 | --- | --- | --- |
-| `windowSize` | `20` | Maximum requests retained per `(route, role, model)` sliding window. |
+| `primaryWindowSize` | `200` | Most recent request outcomes kept per primary model. |
+| `minCanarySamples`, `minBaselineSamples` | `20`, `20` | Outcomes required from the canary and from the pooled baseline before the statistical check runs. |
+| `regressionMargin` | `0.02` | Absolute error-rate increase the canary may add before it counts as a regression. |
+| `rollbackProb` | `0.999` | Roll back when `P(p_canary > p_baseline + regressionMargin \| data) >= 0.999`. Each rate has a uniform `Beta(1, 1)` prior (`ProbCanaryWorse`). |
+| `breakerWindow`, `breakerErrorRate` | `10`, `0.50` | Circuit breaker: roll back immediately when at least 50% of the canary's last 10 requests failed. It ignores the baseline. |
+
+The probability is computed on every canary request. The threshold is set high because repeated checks inflate false rollbacks: see `docs/decisions/005-bayesian-canary-analysis.md` for the measured rate.
+
+### Shadow Controller (`internal/eval/controller.go`)
+| Parameter | Value | Meaning |
+| --- | --- | --- |
+| `windowSize` | `20` | Maximum requests retained per shadow model sliding window. |
 | `minSamples` | `5` | Minimum samples required before evaluating rollback thresholds. |
 | `maxErrorRate` | `0.10` | Trigger rollback when `errors / totalSamples >= 0.10`. |
 | `minSimilarity` | `0.75` | Trigger rollback when shadow `avgJaccard < 0.75` (averaged over non-error samples only). |
 | Promotion criteria | `totalSamples >= 20`, `errorRate < 0.02`, `avgJaccard >= 0.85` | Trigger promotion. |
 
 ### Safety Invariants
-1. **Canary vs. Stable:** Primary-only tracking (`ShadowModel == ""`) evaluates only models with `0 < weight < 100`. Stable 100% production models are ignored.
+1. **Canary vs. Baseline:** Primary-only tracking (`ShadowModel == ""`) records every primary with `weight > 0` and judges only the canaries. The highest-weight primary is the baseline and is never rolled back, even when it fails. A model at weight `0` is ignored, so requests pinned to it with `X-Model-Version` do not enter any window.
 2. **Error vs. Drift Separation:** Shadow errors increment `ErrorCount` without recording `0.0` similarity into Prometheus or `avgJaccard`.
 3. **Shadow-only targets:** If a shadow model is not in `rule.Primaries`, rollback/promotion logs the verdict without mutating primary weights.
 4. **Window Reset:** Triggering rollback or promotion resets that model's sliding window.
