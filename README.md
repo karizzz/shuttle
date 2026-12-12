@@ -3,7 +3,7 @@
 [![CI](https://github.com/karizzz/shuttle/actions/workflows/ci.yml/badge.svg)](https://github.com/karizzz/shuttle/actions/workflows/ci.yml)
 ![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
 
-Shuttle is a Go inference gateway for progressive delivery of LLM backends. It exposes an OpenAI-compatible HTTP endpoint and a unary gRPC service, splits traffic across model versions by weight, mirrors requests asynchronously to shadow candidates, and automatically rolls back or promotes models using sliding-window error and output-drift metrics.
+Shuttle is a Go inference gateway for progressive delivery of LLM backends. It exposes an OpenAI-compatible HTTP endpoint and a unary gRPC service, splits traffic across model versions by weight, mirrors requests asynchronously to shadow candidates, and automatically rolls back or promotes models using canary-versus-baseline error analysis and shadow output-drift metrics.
 
 ## Architecture
 
@@ -37,7 +37,7 @@ flowchart LR
 - **OpenAI-compatible REST and unary gRPC ingress:** `POST /v1/chat/completions` and `gateway.GatewayService/GenerateResponse` share one routing path (`Router.Route`). `GET /healthz` and `GET /readyz` provide container liveness and readiness probes.
 - **Weighted traffic splitting and per-request controls:** Route traffic by weight across primary models, pin a specific primary with `X-Model-Version`, or suppress shadow mirroring with `X-Shadow-Disable: true` (supported on HTTP headers and gRPC metadata).
 - **Non-blocking shadow evaluation:** Mirror a configurable `sample_rate` of requests in isolated goroutines without adding latency to the primary response.
-- **Automated canary rollback and promotion:** Track primary canary error rates and shadow output similarity (Jaccard and Levenshtein) over a 20-request sliding window (minimum 5 samples). Roll back primary canaries when error rate reaches 10%, and roll back shadow candidates when error rate reaches 10% or average Jaccard drops below 0.75. After a full 20-request shadow window with under 2% errors and at least 0.85 average Jaccard, promote primary-listed candidates to 100% (or log readiness for shadow-only targets).
+- **Automated canary rollback and promotion:** Compare each primary canary's error rate with the baseline's over the last 200 requests, and roll the canary back when it is almost certainly worse by more than 2 percentage points (Bayesian Beta-Binomial test, `P >= 0.999`). A circuit breaker rolls back at once when at least half of the canary's last 10 requests fail. Shadow candidates are tracked separately: output similarity (Jaccard and Levenshtein) over a 20-request sliding window (minimum 5 samples), rolled back when error rate reaches 10% or average Jaccard drops below 0.75. After a full 20-request shadow window with under 2% errors and at least 0.85 average Jaccard, promote primary-listed candidates to 100% (or log readiness for shadow-only targets).
 - **Multi-provider registry:** Route models to `mock` or `openai` (`OPENAI_API_KEY`) via `config.json`, with fail-fast provider validation on startup and reload.
 - **Turnkey observability:** Exports 5 Prometheus metric families and ships an auto-provisioned Grafana dashboard loaded as the home page.
 
@@ -72,7 +72,7 @@ make demo
 What happens:
 1. `scripts/demo.sh` verifies `/healthz` and `/readyz`, then collects 30 seconds of healthy baseline traffic (`gpt-4o-prod` at 90%, `gpt-4o-canary` at 10%).
 2. The script injects an 80% error rate into `gpt-4o-canary` via `POST /admin/mock` while preserving its 120ms latency.
-3. Within 60 seconds, `RollbackController` sees canary errors cross the 10% threshold (minimum 5 samples), logs the alert, and sets `gpt-4o-canary` weight to `0%` and `gpt-4o-prod` to `100%`.
+3. Within 60 seconds, the circuit breaker sees at least 5 of the canary's last 10 requests fail, logs the alert, and sets `gpt-4o-canary` weight to `0%` and `gpt-4o-prod` to `100%`.
 4. Watch the error spike and traffic shift in Grafana at `http://localhost:3000`, or follow logs with `make logs`. On exit, the script resets the mock fault settings.
 
 ## API Reference
@@ -159,7 +159,7 @@ cmd/
   client/       gRPC load generator for local and Docker demos
 internal/
   gateway/      Router, HTTPHandler, ConfigManager, ClientRegistry, Prometheus metrics
-  eval/         Jaccard and Levenshtein evaluator, sliding-window RollbackController
+  eval/         Jaccard and Levenshtein evaluator, RollbackController (canary analysis, shadow windows)
 proto/          gRPC service definition (gateway.proto) and generated Go stubs
 grafana/        Auto-provisioned Prometheus datasource and Shuttle dashboard JSON
 scripts/        Automated fault-injection rollback demo (demo.sh)

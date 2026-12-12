@@ -223,7 +223,7 @@ The probability is computed on every canary request. The threshold is set high b
 
 1. **Dockerfiles:**
    - `Dockerfile`: multi-stage static Go build (`CGO_ENABLED=0`) for `cmd/server`, exposing `8080` and `50051`.
-   - `Dockerfile.client`: multi-stage static Go build for `cmd/client`, defaulting `--addr` to `shuttle-server:50051`.
+   - `Dockerfile.client`: multi-stage static Go build for `cmd/client`, defaulting `--addr` to `shuttle-server:50051` and `--interval-ms` to `200`. The circuit breaker needs about 10 canary requests, so a 10% canary share needs this pacing for the demo rollback to fit in 60 seconds (about 33 seconds in a local run).
 2. **Compose Stack (`docker-compose.yml`):**
    - Services: `shuttle-server`, `shuttle-client`, `prometheus`, `grafana`.
    - `shuttle-server` healthcheck polls `/healthz`; `shuttle-client` starts only after `shuttle-server` is healthy.
@@ -234,7 +234,7 @@ The probability is computed on every canary request. The threshold is set high b
    - `grafana/provisioning/dashboards/dashboards.yml` loads `grafana/dashboards/shuttle.json` automatically.
    - Panels cover: Request Rate, P50/P95/P99 Latency, Error Rate, Token Usage, Shadow Similarity (threshold line at `0.75`).
 4. **Demo Script (`scripts/demo.sh`):**
-   - Runs healthy baseline -> injects `error_rate=0.8` on `gpt-4o-canary` -> waits for automatic rollback -> resets mock fault config. Supports `SHUTTLE_HOST` and `SHUTTLE_ADMIN_TOKEN` overrides.
+   - Runs healthy baseline -> injects `error_rate=0.8` on `gpt-4o-canary` -> waits for automatic rollback (the circuit breaker fires after about 10 canary requests) -> resets mock fault config. Supports `SHUTTLE_HOST` and `SHUTTLE_ADMIN_TOKEN` overrides.
 
 ---
 
