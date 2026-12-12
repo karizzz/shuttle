@@ -299,3 +299,38 @@ func TestRouter_EvalDroppedTotal(t *testing.T) {
 		})
 	}
 }
+
+func TestRouter_ClientCancelIsNotReportedToController(t *testing.T) {
+	client := &stubLLMClient{
+		fn: func(ctx context.Context, prompt, model string, temp float32, maxTokens uint32) (string, uint32, error) {
+			if err := ctx.Err(); err != nil {
+				return "", 0, err
+			}
+			return "", 0, errors.New("backend 500")
+		},
+	}
+	router, evalCh := newTestRouter(t, `{
+		"support": {
+			"primaries": [
+				{"model": "gpt-4o-prod", "weight": 50},
+				{"model": "gpt-4o-canary", "weight": 50}
+			]
+		}
+	}`, client)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := router.Route(cancelled, "support", "hi", 0.7, 50, RouteOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Route() with cancelled context err = %v, want context.Canceled", err)
+	}
+	if len(evalCh) != 0 {
+		t.Errorf("a client-cancelled request produced %d eval events, want 0", len(evalCh))
+	}
+
+	if _, err := router.Route(context.Background(), "support", "hi", 0.7, 50, RouteOptions{}); err == nil {
+		t.Fatal("Route() error = nil, want the backend error")
+	}
+	if len(evalCh) != 1 {
+		t.Errorf("a genuine backend failure produced %d eval events, want 1", len(evalCh))
+	}
+}

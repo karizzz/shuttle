@@ -19,4 +19,4 @@ USER shuttle
 COPY --from=builder /out/shuttle-client /usr/local/bin/shuttle-client
 
 ENTRYPOINT ["shuttle-client"]
-CMD ["--addr", "shuttle-server:50051", "--loop=true", "--interval-ms", "800"]
+CMD ["--addr", "shuttle-server:50051", "--loop=true", "--interval-ms", "200"]

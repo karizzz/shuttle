@@ -19,16 +19,62 @@ type ModelWindowMetrics struct {
 	TotalJaccard   float64
 }
 
+// errWindow is a fixed-size ring of request outcomes, where true means the request failed.
+type errWindow struct {
+	failed []bool
+	next   int // slot the next outcome overwrites
+	n      int // outcomes held, up to len(failed)
+}
+
+func newErrWindow(size int) *errWindow {
+	return &errWindow{failed: make([]bool, size)}
+}
+
+func (w *errWindow) add(failed bool) {
+	w.failed[w.next] = failed
+	w.next = (w.next + 1) % len(w.failed)
+	w.n = min(w.n+1, len(w.failed))
+}
+
+// counts returns how many of the most recent k outcomes failed, and how many outcomes
+// that covers (fewer than k while the window is still filling).
+func (w *errWindow) counts(k int) (errs, n int) {
+	n = min(k, w.n)
+	for i := 1; i <= n; i++ {
+		if w.failed[(w.next-i+len(w.failed))%len(w.failed)] {
+			errs++
+		}
+	}
+	return errs, n
+}
+
 // RollbackController listens to evaluation results and triggers configuration updates.
+//
+// Primary traffic (EvalRequest.ShadowModel == "") is judged statistically: a canary rolls back
+// when its error rate is probably worse than the other primaries' by more than regressionMargin,
+// or immediately when the circuit breaker sees it failing outright. Shadow traffic is judged
+// on the simpler fixed thresholds (windowSize, minSamples, maxErrorRate, minSimilarity).
 type RollbackController struct {
 	mu            sync.Mutex
 	configManager *gateway.ConfigManager
 	evalChan      <-chan gateway.EvalRequest
-	windows       map[string]*ModelWindowMetrics // key: route_key + ":" + model
-	windowSize    int
-	minSamples    int     // Minimum requests before triggering evaluations
-	maxErrorRate  float64 // Error rate threshold for rollback (e.g. 0.10 for 10%)
-	minSimilarity float64 // Minimum average similarity for rollback (e.g. 0.70)
+	windows       map[string]*ModelWindowMetrics // shadow windows, key: route_key + ":shadow:" + model
+
+	// Shadow thresholds.
+	windowSize    int     // Shadow window length
+	minSamples    int     // Minimum shadow requests before triggering evaluations
+	maxErrorRate  float64 // Shadow error rate threshold for rollback (e.g. 0.10 for 10%)
+	minSimilarity float64 // Minimum average shadow similarity for rollback (e.g. 0.75)
+
+	// Primary canary-vs-baseline thresholds.
+	primaryWindows     map[string]*errWindow // key: route_key + ":primary:" + model
+	primaryWindowSize  int                   // Outcomes kept per primary model
+	minCanarySamples   int                   // Canary outcomes required before the Bayesian check
+	minBaselineSamples int                   // Pooled baseline outcomes required before the Bayesian check
+	regressionMargin   float64               // Absolute error-rate increase the canary may add (e.g. 0.02)
+	rollbackProb       float64               // Roll back when P(canary worse by margin) reaches this
+	breakerWindow      int                   // Most recent canary outcomes the circuit breaker inspects
+	breakerErrorRate   float64               // Roll back immediately at this error rate over breakerWindow
 }
 
 // NewRollbackController creates a new controller.
@@ -37,10 +83,19 @@ func NewRollbackController(cm *gateway.ConfigManager, evalChan <-chan gateway.Ev
 		configManager: cm,
 		evalChan:      evalChan,
 		windows:       make(map[string]*ModelWindowMetrics),
-		windowSize:    20,   // Keep last 20 requests
-		minSamples:    5,    // Evaluate after 5 requests to avoid noise
-		maxErrorRate:  0.10, // Rollback if error rate >= 10%
+		windowSize:    20,   // Keep last 20 shadow requests
+		minSamples:    5,    // Evaluate shadows after 5 requests to avoid noise
+		maxErrorRate:  0.10, // Rollback shadow candidate if error rate >= 10%
 		minSimilarity: 0.75, // Rollback if similarity drops < 75%
+
+		primaryWindows:     make(map[string]*errWindow),
+		primaryWindowSize:  200,
+		minCanarySamples:   20,
+		minBaselineSamples: 20,
+		regressionMargin:   0.02,
+		rollbackProb:       0.999,
+		breakerWindow:      10,
+		breakerErrorRate:   0.50,
 	}
 }
 
@@ -52,20 +107,6 @@ func (rc *RollbackController) Start() {
 			rc.processRequest(req)
 		}
 	}()
-}
-
-// isPrimaryCandidate checks if a model is currently a canary (weight > 0 and weight < 100) in the given route.
-func (rc *RollbackController) isPrimaryCandidate(routeKey string, model string) bool {
-	rule, exists := rc.configManager.GetRouteRule(routeKey)
-	if !exists {
-		return false
-	}
-	for _, p := range rule.Primaries {
-		if p.Model == model && p.Weight > 0 && p.Weight < 100 {
-			return true
-		}
-	}
-	return false
 }
 
 // isInPrimaries checks if a model exists in the primaries list at all (any weight).
@@ -87,48 +128,8 @@ func (rc *RollbackController) processRequest(req gateway.EvalRequest) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
-	// Case 1: Primary Canary/Active split tracking
 	if req.ShadowModel == "" {
-		if !rc.isPrimaryCandidate(req.RouteKey, req.PrimaryModel) {
-			return // Ignore stable production model requests
-		}
-
-		key := fmt.Sprintf("%s:canary:%s", req.RouteKey, req.PrimaryModel)
-		win, exists := rc.windows[key]
-		if !exists {
-			win = &ModelWindowMetrics{
-				RouteKey: req.RouteKey,
-				Model:    req.PrimaryModel,
-				MaxSize:  rc.windowSize,
-			}
-			rc.windows[key] = win
-		}
-
-		// Add to sliding window
-		win.Requests = append(win.Requests, req)
-		if req.PrimaryErr != nil {
-			win.ErrorCount++
-		}
-
-		// Evict oldest
-		if len(win.Requests) > win.MaxSize {
-			oldest := win.Requests[0]
-			win.Requests = win.Requests[1:]
-			if oldest.PrimaryErr != nil {
-				win.ErrorCount--
-			}
-		}
-
-		totalSamples := len(win.Requests)
-		errorRate := float64(win.ErrorCount) / float64(totalSamples)
-		log.Printf("[CANARY EVAL] Model: %s | Errors: %d/%d (%.1f%%) | Samples: %d", req.PrimaryModel, win.ErrorCount, totalSamples, errorRate*100, totalSamples)
-
-		if totalSamples >= rc.minSamples {
-			if errorRate >= rc.maxErrorRate {
-				rc.triggerRollback(win.RouteKey, win.Model, fmt.Sprintf("Canary High Error Rate (%.1f%% >= %.1f%%)", errorRate*100, rc.maxErrorRate*100))
-				rc.resetWindow(key)
-			}
-		}
+		rc.processPrimary(req)
 		return
 	}
 
@@ -228,6 +229,81 @@ func (rc *RollbackController) processRequest(req gateway.EvalRequest) {
 			rc.triggerPromotion(win.RouteKey, win.Model, avgJaccard)
 			rc.resetWindow(key)
 		}
+	}
+}
+
+// processPrimary records a primary request outcome and, if the model is a canary, decides
+// whether to roll it back. The canaries are all active primaries except the one with the
+// highest weight (the first in config order on a tie), which is the stable baseline and is
+// never judged. The caller holds rc.mu.
+func (rc *RollbackController) processPrimary(req gateway.EvalRequest) {
+	rule, exists := rc.configManager.GetRouteRule(req.RouteKey)
+	if !exists {
+		return
+	}
+	weight, baselineModel, baselineWeight := 0, "", 0
+	for _, p := range rule.Primaries {
+		if p.Model == req.PrimaryModel {
+			weight = p.Weight
+		}
+		if p.Weight > baselineWeight {
+			baselineModel, baselineWeight = p.Model, p.Weight
+		}
+	}
+	key := fmt.Sprintf("%s:primary:%s", req.RouteKey, req.PrimaryModel)
+	if weight == 0 {
+		// Not a primary, or a model at weight 0 (reached only through X-Model-Version). Drop
+		// any window left from before its weight was set to 0 elsewhere, such as a config
+		// reload, so re-enabling it starts clean.
+		delete(rc.primaryWindows, key)
+		return
+	}
+	win, exists := rc.primaryWindows[key]
+	if !exists {
+		win = newErrWindow(rc.primaryWindowSize)
+		rc.primaryWindows[key] = win
+	}
+	win.add(req.PrimaryErr != nil)
+	if req.PrimaryModel == baselineModel {
+		return
+	}
+
+	canaryErrs, canaryN := win.counts(rc.primaryWindowSize)
+
+	// Circuit breaker: judge the most recent outcomes alone, so a canary that was healthy
+	// for a long time and then fails outright is not diluted by its history.
+	if recentErrs, recentN := win.counts(rc.breakerWindow); recentN >= rc.breakerWindow &&
+		float64(recentErrs)/float64(recentN) >= rc.breakerErrorRate {
+		rc.triggerRollback(req.RouteKey, req.PrimaryModel,
+			fmt.Sprintf("Canary Circuit Breaker (%d/%d recent requests failed)", recentErrs, recentN))
+		delete(rc.primaryWindows, key)
+		return
+	}
+
+	// Baseline: every other primary that is still receiving traffic, pooled.
+	baseErrs, baseN := 0, 0
+	for _, p := range rule.Primaries {
+		if p.Model == req.PrimaryModel || p.Weight == 0 {
+			continue
+		}
+		if peer, ok := rc.primaryWindows[fmt.Sprintf("%s:primary:%s", req.RouteKey, p.Model)]; ok {
+			errs, n := peer.counts(rc.primaryWindowSize)
+			baseErrs += errs
+			baseN += n
+		}
+	}
+	if canaryN < rc.minCanarySamples || baseN < rc.minBaselineSamples {
+		return
+	}
+
+	prob := ProbCanaryWorse(canaryErrs, canaryN, baseErrs, baseN, rc.regressionMargin)
+	log.Printf("[CANARY EVAL] Model: %s | Canary errors: %d/%d | Baseline errors: %d/%d | P(worse by >%.0f%%): %.3f",
+		req.PrimaryModel, canaryErrs, canaryN, baseErrs, baseN, rc.regressionMargin*100, prob)
+	if prob >= rc.rollbackProb {
+		rc.triggerRollback(req.RouteKey, req.PrimaryModel,
+			fmt.Sprintf("Canary Error Rate Regression (%d/%d vs baseline %d/%d, P=%.3f >= %.2f)",
+				canaryErrs, canaryN, baseErrs, baseN, prob, rc.rollbackProb))
+		delete(rc.primaryWindows, key)
 	}
 }
 
